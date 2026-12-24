@@ -670,6 +670,8 @@ export class GitActions {
                     reason: "no-changes",
                 };
             }
+            // 提交成功后通知清理已失效的 diff 标签页
+            this.plugin.app.workspace.trigger("obsidian-git:committed");
             return { status: "committed", files: committedFiles };
         } else {
             this.plugin.app.workspace.trigger("obsidian-git:refresh");

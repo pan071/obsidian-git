@@ -39,6 +39,7 @@ import type {
 } from "./types";
 import { GitOperation, mergeSettingsByPriority, NoNetworkError } from "./types";
 import DiffView from "./ui/diff/diffView";
+import { closeStaleDiffLeaves } from "./ui/diff/diffLeaves";
 import SplitDiffView from "./ui/diff/splitDiffView";
 import HistoryView from "./ui/history/historyView";
 import ReadOnlyFileView from "./ui/readOnlyFileView";
@@ -247,6 +248,11 @@ export default class ObsidianGit extends Plugin {
         this.registerEvent(
             this.app.workspace.on("obsidian-git:head-change", () => {
                 this.refreshUpdatedHead();
+            })
+        );
+        this.registerEvent(
+            this.app.workspace.on("obsidian-git:committed", () => {
+                closeStaleDiffLeaves(this.app.workspace);
             })
         );
 

@@ -6,7 +6,11 @@ import {
 } from "./constants";
 import type ObsidianGit from "./main";
 import { SimpleGit } from "./gitManager/simpleGit";
-import { getNewLeaf, splitRemoteBranch } from "./utils";
+import { splitRemoteBranch } from "./utils";
+import {
+    findExistingDiffLeaf,
+    getNewDiffLeaf,
+} from "./ui/diff/diffLeaves";
 import { GeneralModal } from "./ui/modals/generalModal";
 import type { DiffViewState, ReadOnlyFileViewState } from "./types";
 
@@ -100,19 +104,29 @@ export default class Tools {
             bRef: bRef,
         };
 
-        if (diffStyle == "split") {
-            void getNewLeaf(this.plugin.app, event)?.setViewState({
-                type: SPLIT_DIFF_VIEW_CONFIG.type,
-                active: true,
-                state: state,
-            });
-        } else if (diffStyle == "git_unified") {
-            void getNewLeaf(this.plugin.app, event)?.setViewState({
-                type: DIFF_VIEW_CONFIG.type,
-                active: true,
-                state: state,
-            });
+        // 根据差异样式选择对应的视图类型
+        const viewType =
+            diffStyle == "split"
+                ? SPLIT_DIFF_VIEW_CONFIG.type
+                : DIFF_VIEW_CONFIG.type;
+
+        // 相同差异已经打开时直接激活原 tab，不再重复创建
+        const existingLeaf = findExistingDiffLeaf(
+            this.plugin.app.workspace,
+            viewType,
+            state
+        );
+        if (existingLeaf) {
+            void this.plugin.app.workspace.revealLeaf(existingLeaf);
+            return;
         }
+
+        // 新建 diff 视图并追加到当前 tab 组末尾
+        void getNewDiffLeaf(this.plugin.app, event)?.setViewState({
+            type: viewType,
+            active: true,
+            state: state,
+        });
     }
 
     async openFileAtCommit(file: string, ref: string): Promise<void> {
