@@ -99,6 +99,7 @@ export default class ObsidianGit extends Plugin {
      * view until the next status update.
      */
     private unpushedCommits?: Promise<number>;
+    isRefreshingStatus = false;
 
     setPluginState(state: Partial<PluginState>): void {
         this.state = Object.assign(this.state, state);
@@ -107,24 +108,39 @@ export default class ObsidianGit extends Plugin {
 
     async updateCachedStatus(): Promise<Status> {
         this.unpushedCommits = undefined;
+        this.isRefreshingStatus = true;
         this.app.workspace.trigger("obsidian-git:loading-status");
-        this.cachedStatus = await this.gitManager.status();
-        const newMergeInProgress = await this.gitManager.isMergeInProgress();
-        this.setPluginState({
-            mergeInProgress: newMergeInProgress,
-        });
-        await this.branchBar?.display();
+        try {
+            const [cachedStatus, newMergeInProgress] = await Promise.all([
+                this.gitManager.status(),
+                this.gitManager.isMergeInProgress(),
+            ]);
+            this.cachedStatus = cachedStatus;
+            this.setPluginState({
+                mergeInProgress: newMergeInProgress,
+            });
+            void this.branchBar
+                ?.display(cachedStatus.currentBranch)
+                .catch(console.error);
 
-        this.app.workspace.trigger(
-            "obsidian-git:status-changed",
-            this.cachedStatus
-        );
-        return this.cachedStatus;
+            this.app.workspace.trigger(
+                "obsidian-git:status-changed",
+                this.cachedStatus
+            );
+            return this.cachedStatus;
+        } catch (error) {
+            this.app.workspace.trigger("obsidian-git:loading-status-failed");
+            throw error;
+        } finally {
+            this.isRefreshingStatus = false;
+        }
     }
 
     getUnpushedCommits(): Promise<number> {
         if (!this.unpushedCommits) {
-            const unpushedCommits = this.gitManager.getUnpushedCommits();
+            const unpushedCommits = this.gitManager.getUnpushedCommits(
+                this.cachedStatus?.currentBranch
+            );
             this.unpushedCommits = unpushedCommits;
             // Don't cache failures, so the next caller tries again.
             unpushedCommits.catch(() => {
@@ -145,6 +161,7 @@ export default class ObsidianGit extends Plugin {
 
     private async refreshNow(): Promise<void> {
         if (!this.gitReady) return;
+        this.debRefresh?.cancel();
         this.unpushedCommits = undefined;
 
         const gitViews = this.app.workspace.getLeavesOfType(

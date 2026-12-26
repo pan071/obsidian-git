@@ -98,9 +98,23 @@ export class SignsFeature {
     // ========================= REFRESH ==========================
 
     public refresh() {
-        if (this.signsProvider) {
-            this.plg.app.workspace.iterateAllLeaves(this.handleWorkspaceLeaf);
-        }
+        if (!this.signsProvider) return;
+        const seenPaths = new Set<string>();
+        this.plg.app.workspace.iterateAllLeaves((leaf) => {
+            if (leaf.isDeferred ?? false) return;
+            const obsView = leaf.view;
+            if (
+                !(obsView instanceof MarkdownView) ||
+                obsView.file == null ||
+                obsView.allowNoFile === true ||
+                !obsView.containerEl.isShown() ||
+                seenPaths.has(obsView.file.path)
+            ) {
+                return;
+            }
+            seenPaths.add(obsView.file.path);
+            this.signsProvider?.trackChanged(obsView.file).catch(console.error);
+        });
     }
 
     // ========================= CODEMIRROR EXTENSIONS ==========================
@@ -117,8 +131,8 @@ export class SignsFeature {
         }
         this.plg.app.workspace.updateOptions();
 
-        // Handle all already opened files
-        this.plg.app.workspace.iterateAllLeaves(this.handleWorkspaceLeaf);
+        // Handle all already visible files; background tabs refresh on active-leaf-change
+        this.refresh();
     }
 
     private deactivateCodeMirrorExtensions() {

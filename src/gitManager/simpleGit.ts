@@ -39,6 +39,7 @@ export class SimpleGit extends GitManager {
     git!: simple.SimpleGit;
     absoluteRepoPath!: string;
     private askpassServer: AskpassServer | undefined;
+    private mergeHeadPath: string | undefined;
     private unloaded = false;
     useDefaultWindowsGitPath: boolean = false;
     constructor(plugin: ObsidianGit) {
@@ -47,6 +48,7 @@ export class SimpleGit extends GitManager {
 
     async setGitInstance(ignoreError = false): Promise<void> {
         if (this.unloaded) return;
+        this.mergeHeadPath = undefined;
         this.askpassServer?.stop();
         this.askpassServer = undefined;
         const gitInstalled = await this.isGitInstalled();
@@ -95,6 +97,7 @@ export class SimpleGit extends GitManager {
 
             this.git = simpleGit({
                 baseDir: basePath,
+                maxConcurrentProcesses: 8,
                 binary:
                     this.plugin.localStorage.getGitPath() ||
                     (this.useDefaultWindowsGitPath
@@ -430,6 +433,7 @@ export class SimpleGit extends GitManager {
             staged: allFilesFormatted.filter(
                 (e) => e.index !== " " && e.index != "U"
             ),
+            currentBranch: status.detached ? null : (status.current ?? null),
             conflicted,
             stagedOutsideVault,
             conflictedOutsideVault,
@@ -500,13 +504,18 @@ export class SimpleGit extends GitManager {
     }
 
     async isMergeInProgress(): Promise<boolean> {
-        const mergeHead = await this.git.revparse(["--git-path", "MERGE_HEAD"]);
-        const mergeHeadPath = path.resolve(
-            this.absoluteRepoPath,
-            mergeHead.trim()
-        );
+        if (!this.mergeHeadPath) {
+            const mergeHead = await this.git.revparse([
+                "--git-path",
+                "MERGE_HEAD",
+            ]);
+            this.mergeHeadPath = path.resolve(
+                this.absoluteRepoPath,
+                mergeHead.trim()
+            );
+        }
         try {
-            await fsPromises.access(mergeHeadPath);
+            await fsPromises.access(this.mergeHeadPath);
             return true;
         } catch (error) {
             if (
@@ -1016,13 +1025,15 @@ export class SimpleGit extends GitManager {
                 }
                 let remoteChangedFiles: number | null = null;
                 if (pushTarget?.exists) {
-                    remoteChangedFiles = (
-                        await this.git.diffSummary([
-                            currentBranch,
-                            pushTarget.ref,
-                            "--",
-                        ])
-                    ).changed;
+                    remoteChangedFiles = pushTarget.synced
+                        ? 0
+                        : (
+                              await this.git.diffSummary([
+                                  currentBranch,
+                                  pushTarget.ref,
+                                  "--",
+                              ])
+                          ).changed;
                 }
 
                 await this.git.push();
@@ -1045,22 +1056,26 @@ export class SimpleGit extends GitManager {
      */
     private async getPushTarget(
         currentBranch: string
-    ): Promise<{ ref: string; exists: boolean } | undefined> {
-        const ref = (
+    ): Promise<{ ref: string; exists: boolean; synced: boolean } | undefined> {
+        const output = (
             await this.git.raw([
                 "for-each-ref",
-                "--format=%(push)",
+                "--format=%(push)%00%(push:track)",
                 `refs/heads/${currentBranch}`,
             ])
-        ).trim();
-        if (!ref) {
+        ).replace(/\r?\n$/, "");
+        if (!output) {
             return undefined;
         }
 
-        const existingRef = (
-            await this.git.raw(["for-each-ref", "--format=%(refname)", ref])
-        ).trim();
-        return { ref, exists: existingRef === ref };
+        const [ref = "", track = ""] = output.split("\0");
+        if (!ref) {
+            return undefined;
+        }
+        if (track === "[gone]") {
+            return { ref, exists: false, synced: false };
+        }
+        return { ref, exists: true, synced: track === "" };
     }
 
     /**
@@ -1126,8 +1141,11 @@ export class SimpleGit extends GitManager {
         });
     }
 
-    async getUnpushedCommits(): Promise<number> {
-        const currentBranch = await this.getCurrentBranch();
+    async getUnpushedCommits(knownBranch?: string | null): Promise<number> {
+        const currentBranch =
+            knownBranch === undefined
+                ? await this.getCurrentBranch()
+                : (knownBranch ?? undefined);
 
         if (currentBranch == null) {
             return 0;
@@ -1141,6 +1159,9 @@ export class SimpleGit extends GitManager {
             this.plugin.log(
                 `Push target ${pushTarget.ref} does not exist on the remote yet.`
             );
+            return 0;
+        }
+        if (pushTarget.synced) {
             return 0;
         }
 
@@ -1170,12 +1191,7 @@ export class SimpleGit extends GitManager {
             return true;
         }
 
-        const [currentCommit, pushedCommit] = await Promise.all([
-            this.git.revparse([currentBranch]),
-            this.git.revparse([pushTarget.ref]),
-        ]);
-
-        return currentCommit !== pushedCommit;
+        return !pushTarget.synced;
     }
 
     async checkRequirements(): Promise<
@@ -1188,6 +1204,10 @@ export class SimpleGit extends GitManager {
             return "missing-repo";
         }
         return "valid";
+    }
+
+    override async getCurrentBranchName(): Promise<string | undefined> {
+        return this.getCurrentBranch();
     }
 
     /**

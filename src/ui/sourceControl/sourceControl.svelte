@@ -27,6 +27,7 @@
 
     let { plugin, view }: Props = $props();
     let loading: boolean = $state(false);
+    let commitInProgress: boolean = $state(false);
     let repositoryMissing = $state(false);
     let setupInProgress = $state(false);
     let mergeInProgress = $state(false);
@@ -53,6 +54,7 @@
         })
     );
     let unPushedCommits = $state(0);
+    let unpushedUpdateSeq = 0;
     let stagedClosed: Record<string, boolean> = $state({});
     let unstagedClosed: Record<string, boolean> = $state({});
     let conflictsClosed: Record<string, boolean> = $state({});
@@ -87,8 +89,13 @@
         );
         view.registerEvent(
             view.app.workspace.on(
-                "obsidian-git:status-changed",
-                () => void refresh().catch(console.error)
+                "obsidian-git:loading-status-failed",
+                () => (loading = false)
+            )
+        );
+        view.registerEvent(
+            view.app.workspace.on("obsidian-git:status-changed", () =>
+                refresh()
             )
         );
         view.registerEvent(
@@ -96,7 +103,7 @@
                 "obsidian-git:repository-state-changed",
                 () => {
                     repositoryMissing = plugin.repositoryMissing;
-                    void refresh().catch(console.error);
+                    refresh();
                 }
             )
         );
@@ -112,7 +119,7 @@
         if (view.plugin.cachedStatus == undefined) {
             view.plugin.refresh().catch(console.error);
         } else {
-            refresh().catch(console.error);
+            refresh();
         }
 
         view.scope = new Scope(plugin.app.scope);
@@ -176,7 +183,7 @@
     }
 
     function canCommit(mode: CommitMode): boolean {
-        if (hasConflicts) return false;
+        if (commitInProgress || hasConflicts) return false;
         if (mode === "staged") return stagedCount > 0;
         if (mode === "all") return hasChanges;
         return (
@@ -187,36 +194,68 @@
     }
 
     function canCommitAndSync(mode: "staged" | "all"): boolean {
-        if (hasConflicts) return false;
+        if (commitInProgress || hasConflicts) return false;
         return mode === "all" || stagedCount > 0;
+    }
+
+    function finishActionLoading() {
+        if (!plugin.isRefreshingStatus) {
+            loading = false;
+        }
     }
 
     function commit(mode: CommitMode = "smart") {
         if (!canCommit(mode)) return;
         loading = true;
         if (status) {
-            plugin.promiseQueue.addTask(() =>
-                plugin.gitActions
-                    .commit({ fromAuto: false, commitMessage, mode })
-                    .then(() => (commitMessage = plugin.settings.commitMessage))
-                    .finally(triggerRefresh)
+            commitInProgress = true;
+            plugin.promiseQueue.addTask(
+                () =>
+                    plugin.gitActions
+                        .commit({ fromAuto: false, commitMessage, mode })
+                        .then((res) => {
+                            if (
+                                res.status === "success" &&
+                                res.value.status === "committed"
+                            ) {
+                                commitMessage = plugin.settings.commitMessage;
+                            }
+                        }),
+                () => {
+                    commitInProgress = false;
+                    finishActionLoading();
+                }
             );
+        } else {
+            loading = false;
         }
     }
 
     function amendStaged() {
         if (!canCommit("staged")) return;
         loading = true;
-        plugin.promiseQueue.addTask(() =>
-            plugin.gitActions
-                .commit({
-                    fromAuto: false,
-                    commitMessage,
-                    mode: "staged",
-                    amend: true,
-                })
-                .then(() => (commitMessage = plugin.settings.commitMessage))
-                .finally(triggerRefresh)
+        commitInProgress = true;
+        plugin.promiseQueue.addTask(
+            () =>
+                plugin.gitActions
+                    .commit({
+                        fromAuto: false,
+                        commitMessage,
+                        mode: "staged",
+                        amend: true,
+                    })
+                    .then((res) => {
+                        if (
+                            res.status === "success" &&
+                            res.value.status === "committed"
+                        ) {
+                            commitMessage = plugin.settings.commitMessage;
+                        }
+                    }),
+            () => {
+                commitInProgress = false;
+                finishActionLoading();
+            }
         );
     }
 
@@ -224,18 +263,32 @@
         if (!canCommitAndSync(mode)) return;
         loading = true;
         if (status) {
-            plugin.promiseQueue.addTask(() =>
-                plugin.gitActions
-                    .commitAndSync({
-                        fromAutoBackup: false,
-                        commitMessage,
-                        mode,
-                    })
-                    .then(() => {
-                        commitMessage = plugin.settings.commitMessage;
-                    })
-                    .finally(triggerRefresh)
+            commitInProgress = true;
+            plugin.promiseQueue.addTask(
+                () =>
+                    plugin.gitActions
+                        .commitAndSync({
+                            fromAutoBackup: false,
+                            commitMessage,
+                            mode,
+                        })
+                        .then((res) => {
+                            if (
+                                res.status === "success" &&
+                                res.value.status !== "skipped" &&
+                                "commit" in res.value &&
+                                res.value.commit.status === "committed"
+                            ) {
+                                commitMessage = plugin.settings.commitMessage;
+                            }
+                        }),
+                () => {
+                    commitInProgress = false;
+                    finishActionLoading();
+                }
             );
+        } else {
+            loading = false;
         }
     }
 
@@ -274,79 +327,105 @@
         menu.showAtMouseEvent(event);
     }
 
-    async function refresh(): Promise<void> {
+    function refreshUnpushedCommits(): void {
+        const seq = ++unpushedUpdateSeq;
+        void plugin
+            .getUnpushedCommits()
+            .then((count) => {
+                if (seq === unpushedUpdateSeq) {
+                    unPushedCommits = count;
+                }
+            })
+            .catch(console.error);
+    }
+
+    function refresh(): void {
         if (!plugin.gitReady) {
+            unpushedUpdateSeq++;
+            unPushedCommits = 0;
             status = undefined;
-            loading = false;
-            return;
-        }
-        unPushedCommits = await plugin.getUnpushedCommits();
-
-        status = plugin.cachedStatus;
-        mergeInProgress = plugin.state.mergeInProgress;
-        loading = false;
-        if (
-            plugin.lastPulledFiles &&
-            plugin.lastPulledFiles != lastPulledFiles
-        ) {
-            lastPulledFiles = plugin.lastPulledFiles;
-
-            lastPulledFilesHierarchy = {
-                title: "",
-                path: "",
-                vaultPath: "",
-                children: plugin.gitManager.getTreeStructure(
-                    lastPulledFiles,
-                    plugin.settings.limitToVault ? "vault" : "repository"
-                ),
-            };
-        }
-        if (status) {
-            const sort = (a: FileStatusResult, b: FileStatusResult) => {
-                return a.vaultPath
-                    .split("/")
-                    .last()!
-                    .localeCompare(getDisplayPath(b.vaultPath));
-            };
-            status.changed.sort(sort);
-            status.staged.sort(sort);
-            changeHierarchy = {
-                title: "",
-                path: "",
-                vaultPath: "",
-                children: plugin.gitManager.getTreeStructure(
-                    status.changed,
-                    plugin.settings.limitToVault ? "vault" : "repository"
-                ),
-            };
-            stagedHierarchy = {
-                title: "",
-                path: "",
-                vaultPath: "",
-                children: plugin.gitManager.getTreeStructure(
-                    status.staged,
-                    plugin.settings.limitToVault ? "vault" : "repository"
-                ),
-            };
-            conflictHierarchy = {
-                title: "",
-                path: "",
-                vaultPath: "",
-                children: plugin.gitManager.getTreeStructure(
-                    status.conflicted.map((path) => ({
-                        path,
-                        vaultPath: plugin.gitManager.getRelativeVaultPath(path),
-                        index: "U",
-                        workingDir: "U",
-                    }))
-                ),
-            };
-        } else {
             changeHierarchy = undefined;
             stagedHierarchy = undefined;
             conflictHierarchy = undefined;
+            loading = false;
+            return;
         }
-        await updateConflictCounts();
+
+        try {
+            status = plugin.cachedStatus;
+            mergeInProgress = plugin.state.mergeInProgress;
+            if (
+                plugin.lastPulledFiles &&
+                plugin.lastPulledFiles != lastPulledFiles
+            ) {
+                lastPulledFiles = plugin.lastPulledFiles;
+
+                lastPulledFilesHierarchy = {
+                    title: "",
+                    path: "",
+                    vaultPath: "",
+                    children: plugin.gitManager.getTreeStructure(
+                        lastPulledFiles,
+                        plugin.settings.limitToVault ? "vault" : "repository"
+                    ),
+                };
+            }
+            if (status) {
+                const sort = (a: FileStatusResult, b: FileStatusResult) => {
+                    return a.vaultPath
+                        .split("/")
+                        .last()!
+                        .localeCompare(getDisplayPath(b.vaultPath));
+                };
+                status.changed.sort(sort);
+                status.staged.sort(sort);
+                changeHierarchy = {
+                    title: "",
+                    path: "",
+                    vaultPath: "",
+                    children: plugin.gitManager.getTreeStructure(
+                        status.changed,
+                        plugin.settings.limitToVault ? "vault" : "repository"
+                    ),
+                };
+                stagedHierarchy = {
+                    title: "",
+                    path: "",
+                    vaultPath: "",
+                    children: plugin.gitManager.getTreeStructure(
+                        status.staged,
+                        plugin.settings.limitToVault ? "vault" : "repository"
+                    ),
+                };
+                conflictHierarchy = {
+                    title: "",
+                    path: "",
+                    vaultPath: "",
+                    children: plugin.gitManager.getTreeStructure(
+                        status.conflicted.map((path) => ({
+                            path,
+                            vaultPath:
+                                plugin.gitManager.getRelativeVaultPath(path),
+                            index: "U",
+                            workingDir: "U",
+                        }))
+                    ),
+                };
+            } else {
+                changeHierarchy = undefined;
+                stagedHierarchy = undefined;
+                conflictHierarchy = undefined;
+            }
+        } finally {
+            loading = false;
+        }
+
+        refreshUnpushedCommits();
+        if ((status?.conflicted.length ?? 0) > 0) {
+            void updateConflictCounts();
+        } else if (Object.keys(conflictCounts).length > 0) {
+            conflictCounts = {};
+        }
     }
 
     // Serialize updates so concurrent file saves cannot overwrite newer counts.
@@ -380,6 +459,9 @@
     }
 
     function triggerRefresh() {
+        if (plugin.gitReady) {
+            loading = true;
+        }
         view.app.workspace.trigger("obsidian-git:refresh");
     }
 
@@ -394,25 +476,33 @@
     function stageAll(event: MouseEvent) {
         event.stopPropagation();
         loading = true;
-        plugin.promiseQueue.addTask(() => plugin.gitActions.stageAll());
+        plugin.promiseQueue.addTask(
+            () => plugin.gitActions.stageAll(),
+            finishActionLoading
+        );
     }
 
     function unstageAll(event: MouseEvent) {
         event.stopPropagation();
         loading = true;
-        plugin.promiseQueue.addTask(() => plugin.gitActions.unstageAll());
+        plugin.promiseQueue.addTask(
+            () => plugin.gitActions.unstageAll(),
+            finishActionLoading
+        );
     }
 
     function push() {
         loading = true;
-        plugin.promiseQueue.addTask(() =>
-            plugin.gitActions.push().finally(triggerRefresh)
+        plugin.promiseQueue.addTask(
+            () => plugin.gitActions.push(),
+            finishActionLoading
         );
     }
     function pull() {
         loading = true;
-        plugin.promiseQueue.addTask(() =>
-            plugin.gitActions.pullChangesFromRemote().finally(triggerRefresh)
+        plugin.promiseQueue.addTask(
+            () => plugin.gitActions.pullChangesFromRemote(),
+            finishActionLoading
         );
     }
     function discard(event: Event) {

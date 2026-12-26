@@ -1,5 +1,6 @@
 import type { Extension } from "@codemirror/state";
 import type { TFile } from "obsidian";
+import { coalesce } from "src/coalesce";
 import { eventsPerFilePathSingleton } from "src/editor/eventsPerFilepath";
 import type ObsidianGit from "src/main";
 import {
@@ -16,6 +17,8 @@ import {
 
 export { previewColor } from "src/editor/lineAuthor/view/gutter/coloring";
 export class SignsProvider {
+    private computeByPath = new Map<string, () => Promise<void>>();
+
     constructor(private plugin: ObsidianGit) {}
 
     public async trackChanged(file: TFile): Promise<void> {
@@ -37,10 +40,18 @@ export class SignsProvider {
             return;
         }
 
-        return this.computeSigns(file.path);
+        const filepath = file.path;
+        let run = this.computeByPath.get(filepath);
+        if (!run) {
+            run = coalesce(() => this.computeSigns(filepath));
+            this.computeByPath.set(filepath, run);
+        }
+        return run();
     }
 
-    public destroy() {}
+    public destroy() {
+        this.computeByPath.clear();
+    }
 
     private async computeSigns(filepath: string) {
         const gitManager =

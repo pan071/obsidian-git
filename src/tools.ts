@@ -20,6 +20,29 @@ export default class Tools {
     async hasTooBigFiles(
         files: { vaultPath: string; path: string }[]
     ): Promise<boolean> {
+        const over100mbFiles: { vaultPath: string; path: string }[] = [];
+        for (const f of files) {
+            const file = this.plugin.app.vault.getAbstractFileByPath(
+                f.vaultPath
+            );
+            if (file instanceof TFile) {
+                // Prefer the cached file size if available
+                if (file.stat.size >= 100000000) {
+                    over100mbFiles.push(f);
+                }
+            } else {
+                const statRes = await this.plugin.app.vault.adapter
+                    .stat(f.vaultPath)
+                    .catch(() => null);
+                if (statRes && statRes.size >= 100000000) {
+                    over100mbFiles.push(f);
+                }
+            }
+        }
+        if (over100mbFiles.length === 0) {
+            return false;
+        }
+
         const branchInfo = await this.plugin.gitManager.branchInfo();
         const remote = branchInfo.tracking
             ? splitRemoteBranch(branchInfo.tracking)[0]
@@ -34,34 +57,15 @@ export default class Tools {
             const tooBigFiles = [];
 
             const gitManager = this.plugin.gitManager;
-            for (const f of files) {
-                const file = this.plugin.app.vault.getAbstractFileByPath(
-                    f.vaultPath
-                );
-                let over100mb = false;
-
-                if (file instanceof TFile) {
-                    // Prefer the cached file size if available
-                    if (file.stat.size >= 100000000) {
-                        over100mb = true;
-                    }
-                } else {
-                    const statRes = await this.plugin.app.vault.adapter.stat(
-                        f.vaultPath
+            for (const f of over100mbFiles) {
+                let isFileTrackedByLfs = false;
+                if (gitManager instanceof SimpleGit) {
+                    isFileTrackedByLfs = await gitManager.isFileTrackedByLFS(
+                        f.path
                     );
-                    if (statRes && statRes.size >= 100000000) {
-                        over100mb = true;
-                    }
                 }
-                if (over100mb) {
-                    let isFileTrackedByLfs = false;
-                    if (gitManager instanceof SimpleGit) {
-                        isFileTrackedByLfs =
-                            await gitManager.isFileTrackedByLFS(f.path);
-                    }
-                    if (!isFileTrackedByLfs) {
-                        tooBigFiles.push(f);
-                    }
+                if (!isFileTrackedByLfs) {
+                    tooBigFiles.push(f);
                 }
             }
 

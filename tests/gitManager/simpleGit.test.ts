@@ -1178,3 +1178,90 @@ describe("SimpleGit.show", () => {
         expect(content).toBe("HIDDEN\n");
     });
 });
+
+describe("SimpleGit refresh and commit optimizations", () => {
+    it("populates currentBranch on status for normal and detached HEAD", async () => {
+        const { repo, manager } = withCleanup(
+            await createSimpleGitTestContext()
+        );
+
+        expect((await manager.status()).currentBranch).toBe("main");
+
+        await repo.raw(["checkout", "--quiet", "--detach"]);
+        expect((await manager.status()).currentBranch).toBeNull();
+    });
+
+    it("caches the MERGE_HEAD path across repeated isMergeInProgress checks", async () => {
+        const { repo, manager } = withCleanup(
+            await createSimpleGitTestContext()
+        );
+        const revparseSpy = vi.spyOn(manager.git, "revparse");
+
+        expect(await manager.isMergeInProgress()).toBe(false);
+        await createPullConflict(repo);
+        await repo.git.fetch();
+        await expect(repo.git.merge(["origin/main"])).rejects.toThrow();
+
+        expect(await manager.isMergeInProgress()).toBe(true);
+        repo.write("note.md", "resolved\n");
+        await manager.stage("note.md", false);
+        await manager.commit({ message: "resolve merge" });
+        expect(await manager.isMergeInProgress()).toBe(false);
+
+        const mergeHeadCalls = revparseSpy.mock.calls.filter(
+            ([args]) =>
+                Array.isArray(args) &&
+                args[0] === "--git-path" &&
+                args[1] === "MERGE_HEAD"
+        );
+        expect(mergeHeadCalls).toHaveLength(1);
+    });
+
+    it("skips symbolic-ref and diffSummary when knownBranch is already synced", async () => {
+        const { manager } = withCleanup(await createSimpleGitTestContext());
+        const rawSpy = vi.spyOn(manager.git, "raw");
+        const diffSummarySpy = vi.spyOn(manager.git, "diffSummary");
+
+        expect(await manager.getUnpushedCommits("main")).toBe(0);
+
+        expect(diffSummarySpy).not.toHaveBeenCalled();
+        expect(rawSpy).toHaveBeenCalledExactlyOnceWith([
+            "for-each-ref",
+            "--format=%(push)%00%(push:track)",
+            "refs/heads/main",
+        ]);
+    });
+
+    it("refreshes asynchronously once after commit without blocking on a second status call", async () => {
+        const { repo, plugin, manager } = withCleanup(
+            await createSimpleGitTestContext()
+        );
+        repo.write("note.md", "updated\n");
+        plugin.state.mergeInProgress = true;
+        const updateCachedStatus = vi.fn(() => manager.status());
+        plugin.updateCachedStatus = updateCachedStatus;
+        plugin.isAllInitialized = vi.fn().mockResolvedValue(true);
+        plugin.tools = {
+            hasTooBigFiles: vi.fn().mockResolvedValue(false),
+        } as unknown as typeof plugin.tools;
+        plugin.displayMessage = vi.fn();
+
+        const result = await new GitActions(plugin).commit({
+            fromAuto: false,
+            mode: "all",
+            commitMessage: "single status commit",
+        });
+
+        expect(result).toEqual({
+            status: "success",
+            value: { status: "committed", files: 1 },
+        });
+        expect(updateCachedStatus).toHaveBeenCalledOnce();
+        expect(plugin.setPluginState).toHaveBeenCalledWith({
+            mergeInProgress: false,
+        });
+        expect(plugin.app.workspace.trigger).toHaveBeenCalledWith(
+            "obsidian-git:refresh"
+        );
+    });
+});

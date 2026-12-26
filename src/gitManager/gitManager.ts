@@ -86,7 +86,11 @@ export abstract class GitManager {
 
     abstract push(): Promise<PushResult>;
 
-    abstract getUnpushedCommits(): Promise<number>;
+    abstract getUnpushedCommits(currentBranch?: string | null): Promise<number>;
+
+    async getCurrentBranchName(): Promise<string | undefined> {
+        return (await this.branchInfo()).current;
+    }
 
     abstract canPush(): Promise<boolean>;
 

@@ -13,11 +13,14 @@ export class BranchStatusBar {
         });
     }
 
-    async display() {
+    async display(currentBranch?: string | null) {
         if (this.plugin.gitReady) {
-            const branchInfo = await this.plugin.gitManager.branchInfo();
-            if (branchInfo.current != undefined) {
-                this.statusBarEl.setText(branchInfo.current);
+            const current =
+                currentBranch === undefined
+                    ? await this.plugin.gitManager.getCurrentBranchName()
+                    : (currentBranch ?? undefined);
+            if (current != undefined) {
+                this.statusBarEl.setText(current);
             } else {
                 this.statusBarEl.empty();
             }

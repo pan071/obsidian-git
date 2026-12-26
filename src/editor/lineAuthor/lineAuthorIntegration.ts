@@ -102,6 +102,28 @@ export class LineAuthoringFeature {
         }
     }
 
+    public refreshVisibleLeaves() {
+        if (!this.lineAuthorInfoProvider) return;
+        const seenPaths = new Set<string>();
+        this.plg.app.workspace.iterateAllLeaves((leaf) => {
+            if (leaf.isDeferred ?? false) return;
+            const obsView = leaf.view;
+            if (
+                !(obsView instanceof MarkdownView) ||
+                obsView.file == null ||
+                obsView.allowNoFile === true ||
+                !obsView.containerEl.isShown() ||
+                seenPaths.has(obsView.file.path)
+            ) {
+                return;
+            }
+            seenPaths.add(obsView.file.path);
+            this.lineAuthorInfoProvider
+                ?.trackChanged(obsView.file)
+                .catch(console.error);
+        });
+    }
+
     // ========================= CODEMIRROR EXTENSIONS ==========================
 
     private activateCodeMirrorExtensions() {
@@ -110,8 +132,8 @@ export class LineAuthoringFeature {
         this.codeMirrorExtensions.push(enabledLineAuthorInfoExtensions);
         this.plg.app.workspace.updateOptions();
 
-        // Handle all already opened files
-        this.plg.app.workspace.iterateAllLeaves(this.handleWorkspaceLeaf);
+        // Handle all already visible files; background tabs refresh on active-leaf-change
+        this.refreshVisibleLeaves();
     }
 
     private deactivateCodeMirrorExtensions() {
@@ -213,7 +235,7 @@ export class LineAuthoringFeature {
 
     private createHeadChangeEvent(): EventRef {
         return this.plg.app.workspace.on("obsidian-git:head-change", () => {
-            this.refreshLineAuthorViews();
+            this.refreshVisibleLeaves();
         });
     }
 

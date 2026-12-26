@@ -159,6 +159,11 @@ export interface Status {
     all: FileStatusResult[];
     changed: FileStatusResult[];
     staged: FileStatusResult[];
+    /**
+     * Checked-out branch name when already resolved by the status call,
+     * `null` for a detached HEAD, or `undefined` when not resolved.
+     */
+    currentBranch?: string | null;
 
     /**
      * Number of staged files omitted because they are outside the vault.
@@ -627,6 +632,22 @@ declare module "obsidian" {
             ctx?: unknown
         ): EventRef;
         /**
+         * Emitted when loading a new cached status fails.
+         */
+        on(
+            name: "obsidian-git:loading-status-failed",
+            callback: () => void,
+            ctx?: unknown
+        ): EventRef;
+        /**
+         * Emitted after a commit created a new snapshot.
+         */
+        on(
+            name: "obsidian-git:committed",
+            callback: () => void,
+            ctx?: unknown
+        ): EventRef;
+        /**
          * Emitted when the HEAD changed.
          */
         on(
@@ -665,6 +686,8 @@ declare module "obsidian" {
         trigger(name: "obsidian-git:refreshed"): void;
         trigger(name: "obsidian-git:refresh"): void;
         trigger(name: "obsidian-git:loading-status"): void;
+        trigger(name: "obsidian-git:loading-status-failed"): void;
+        trigger(name: "obsidian-git:committed"): void;
         trigger(name: "obsidian-git:head-change"): void;
         trigger(name: "obsidian-git:status-changed", status: Status): void;
         trigger(name: "obsidian-git:repository-state-changed"): void;

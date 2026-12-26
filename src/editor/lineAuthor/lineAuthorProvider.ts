@@ -1,6 +1,7 @@
 import type { Extension } from "@codemirror/state";
 import { Prec } from "@codemirror/state";
 import type { TFile } from "obsidian";
+import { coalesce } from "src/coalesce";
 import { eventsPerFilePathSingleton } from "src/editor/eventsPerFilepath";
 import type {
     LineAuthoring,
@@ -26,6 +27,7 @@ export class LineAuthorProvider {
      * See {@link LineAuthoringId}
      */
     private lineAuthorings: Map<LineAuthoringId, LineAuthoring> = new Map();
+    private computeByPath = new Map<string, () => Promise<void>>();
 
     constructor(private plugin: ObsidianGit) {}
 
@@ -48,10 +50,17 @@ export class LineAuthorProvider {
             return;
         }
 
-        return this.computeLineAuthorInfo(file.path);
+        const filepath = file.path;
+        let run = this.computeByPath.get(filepath);
+        if (!run) {
+            run = coalesce(() => this.computeLineAuthorInfo(filepath));
+            this.computeByPath.set(filepath, run);
+        }
+        return run();
     }
 
     public destroy() {
+        this.computeByPath.clear();
         this.lineAuthorings.clear();
         clearViewCache();
     }

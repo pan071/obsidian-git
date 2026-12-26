@@ -655,9 +655,9 @@ export class GitActions {
                 });
             }
 
-            // Handle eventually resolved conflicts
-            if (this.plugin.gitManager instanceof SimpleGit) {
-                await this.plugin.updateCachedStatus();
+            // Clear merge state immediately so a follow-up push in commit-and-sync is not blocked before the async refresh finishes
+            if (mergeInProgress) {
+                this.plugin.setPluginState({ mergeInProgress: false });
             }
 
             this.plugin.app.workspace.trigger("obsidian-git:refresh");
