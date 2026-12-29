@@ -1,8 +1,13 @@
+import { ChangeSet, EditorState, RangeSetBuilder } from "@codemirror/state";
+import { Decoration, WidgetType } from "@codemirror/view";
 import { mkdirSync } from "fs";
 import path from "path";
 import { describe, expect, it, vi } from "vitest";
 
-import SplitDiffView, { getSplitDiffTimeout } from "src/ui/diff/splitDiffView";
+import SplitDiffView, {
+    computeTextChanges,
+    getSplitDiffTimeout,
+} from "src/ui/diff/splitDiffView";
 import type { DiffViewState } from "src/types";
 import { withCleanup } from "../../helpers/cleanup";
 import {
@@ -235,5 +240,50 @@ describe("SplitDiffView", () => {
         expect(view.mergeView?.b.dispatch).toHaveBeenCalledOnce();
         expect(view.mergeView?.a.requestMeasure).toHaveBeenCalledOnce();
         expect(view.mergeView?.b.requestMeasure).toHaveBeenCalledOnce();
+    });
+});
+
+class DummyCollapseWidget extends WidgetType {
+    toDOM(): HTMLElement {
+        return null as unknown as HTMLElement;
+    }
+}
+
+describe("computeTextChanges", () => {
+    it("produces surgical multi-hunk changes that preserve collapsed ranges", () => {
+        const oldLines = Array.from(
+            { length: 600 },
+            (_, i) => `line ${i + 1} content`
+        );
+        const newLines = [...oldLines];
+        newLines[9] = "line 10 edited";
+        newLines[579] = "line 580 edited";
+
+        const oldText = oldLines.join("\n");
+        const newText = newLines.join("\n");
+
+        const changes = computeTextChanges(oldText, newText);
+        expect(changes).toHaveLength(2);
+
+        const state = EditorState.create({ doc: oldText });
+        const changeSet = ChangeSet.of(changes, state.doc.length);
+        expect(changeSet.apply(state.doc).toString()).toBe(newText);
+
+        // Simulate a collapsed unchanged block between the two edited lines (lines 56..575)
+        const builder = new RangeSetBuilder<Decoration>();
+        builder.add(
+            state.doc.line(56).from,
+            state.doc.line(575).to,
+            Decoration.replace({
+                widget: new DummyCollapseWidget(),
+                block: true,
+            })
+        );
+        const collapsed = builder.finish();
+        expect(collapsed.map(changeSet).size).toBe(1);
+    });
+
+    it("ignores CRLF-only differences against LF editor documents", () => {
+        expect(computeTextChanges("a\nb\nc", "a\r\nb\r\nc")).toEqual([]);
     });
 });

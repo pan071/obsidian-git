@@ -22,6 +22,7 @@ import {
     lineNumbers,
     ViewPlugin,
 } from "@codemirror/view";
+import { diffLines } from "diff";
 import { GitError } from "simple-git";
 import { Hunks } from "src/editor/signs/hunks";
 import { rawHunkFromChunk, rawHunksToHunks } from "src/editor/signs/diff";
@@ -47,6 +48,78 @@ export function getSplitDiffTimeout(
             ? configuredTimeout
             : DEFAULT_SETTINGS.diffTimeout;
     return editable ? timeout : timeout * READ_ONLY_DIFF_TIMEOUT_FACTOR;
+}
+
+/**
+ * Computes minimal character-level changes per modified line block between
+ * `oldText` and `newText`. Dispatching minimal edits instead of replacing the
+ * whole document preserves CodeMirror's `collapseUnchanged` ranges on both
+ * sides of the MergeView and keeps incremental chunk updates fast.
+ */
+export function computeTextChanges(
+    oldText: string,
+    newText: string
+): { from: number; to: number; insert: string }[] {
+    const normalizedOld = oldText.replace(/\r\n?/g, "\n");
+    const normalizedNew = newText.replace(/\r\n?/g, "\n");
+    if (normalizedOld === normalizedNew) return [];
+
+    const parts = diffLines(normalizedOld, normalizedNew);
+    const changes: { from: number; to: number; insert: string }[] = [];
+    let pos = 0;
+
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
+        if (!part.added && !part.removed) {
+            pos += part.value.length;
+            continue;
+        }
+        if (part.removed) {
+            const next = parts[i + 1];
+            const removed = part.value;
+            const added = next?.added ? next.value : "";
+            if (next?.added) {
+                i++;
+            }
+
+            const minLen = Math.min(removed.length, added.length);
+            let prefix = 0;
+            while (
+                prefix < minLen &&
+                removed.charCodeAt(prefix) === added.charCodeAt(prefix)
+            ) {
+                prefix++;
+            }
+            let removedEnd = removed.length;
+            let addedEnd = added.length;
+            while (
+                removedEnd > prefix &&
+                addedEnd > prefix &&
+                removed.charCodeAt(removedEnd - 1) ===
+                    added.charCodeAt(addedEnd - 1)
+            ) {
+                removedEnd--;
+                addedEnd--;
+            }
+
+            if (prefix < removedEnd || prefix < addedEnd) {
+                changes.push({
+                    from: pos + prefix,
+                    to: pos + removedEnd,
+                    insert: added.slice(prefix, addedEnd),
+                });
+            }
+            pos += removed.length;
+        } else if (part.added) {
+            changes.push({
+                from: pos,
+                to: pos,
+                insert: part.value,
+            });
+        }
+    }
+
+    return changes;
 }
 
 // This class is not extending `FileView', because it needs a `TFile`, which is not possible for dot files like `.gitignore`, which this editor should support as well.`
@@ -388,13 +461,13 @@ export default class SplitDiffView extends ItemView {
                 this.plugin.gitManager.getRelativeVaultPath(this.state.bFile)
             );
             if (this.closed || !this.mergeView) return;
-            if (newContent != bEditor.state.doc.toString()) {
+            const changes = computeTextChanges(
+                bEditor.state.doc.toString(),
+                newContent
+            );
+            if (changes.length > 0) {
                 const transaction = bEditor.state.update({
-                    changes: {
-                        from: 0,
-                        to: bEditor.state.doc.length,
-                        insert: newContent,
-                    },
+                    changes,
                     // The remote annotation is used to mark that change as external
                     // so the new state is not written back to the file, because it
                     // just came from the file system
@@ -434,26 +507,28 @@ export default class SplitDiffView extends ItemView {
                 this.pendingRecreate = true;
                 return;
             }
-            if (aText != aEditor.state.doc.toString()) {
+            const aChanges = computeTextChanges(
+                aEditor.state.doc.toString(),
+                aText
+            );
+            if (aChanges.length > 0) {
                 const aTransaction = aEditor.state.update({
-                    changes: {
-                        from: 0,
-                        to: aEditor.state.doc.length,
-                        insert: aText,
-                    },
+                    changes: aChanges,
                 });
                 aEditor.dispatch(aTransaction);
             }
 
-            if (bText != undefined && bText != bEditor.state.doc.toString()) {
-                const bTransaction = bEditor.state.update({
-                    changes: {
-                        from: 0,
-                        to: bEditor.state.doc.length,
-                        insert: bText,
-                    },
-                });
-                bEditor.dispatch(bTransaction);
+            if (bText != undefined) {
+                const bChanges = computeTextChanges(
+                    bEditor.state.doc.toString(),
+                    bText
+                );
+                if (bChanges.length > 0) {
+                    const bTransaction = bEditor.state.update({
+                        changes: bChanges,
+                    });
+                    bEditor.dispatch(bTransaction);
+                }
             }
         } finally {
             this.refreshing = false;
