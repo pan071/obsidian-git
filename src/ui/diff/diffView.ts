@@ -15,6 +15,8 @@ import {
 export default class DiffView extends ItemView {
     parser: DOMParser;
     gettingDiff = false;
+    private pendingRefresh = false;
+    private closed = false;
     state!: DiffViewState;
     gitRefreshRef!: EventRef;
     gitViewRefreshRef!: EventRef;
@@ -223,77 +225,89 @@ export default class DiffView extends ItemView {
     }
 
     onClose(): Promise<void> {
+        this.closed = true;
+        this.pendingRefresh = false;
         this.app.workspace.offref(this.gitRefreshRef);
         this.app.workspace.offref(this.gitViewRefreshRef);
         return super.onClose();
     }
 
     async onOpen(): Promise<void> {
+        this.closed = false;
         await this.refresh();
         return super.onOpen();
     }
 
     async refresh(): Promise<void> {
-        if (this.state?.bFile && !this.gettingDiff && this.plugin.gitManager) {
-            this.gettingDiff = true;
-            try {
-                let diff = await this.plugin.gitManager.getDiffString(
-                    this.state.bFile,
-                    this.state.aRef == "HEAD",
-                    this.state.bRef
-                );
-                this.contentEl.empty();
+        if (this.closed || !this.state?.bFile || !this.plugin.gitManager) {
+            return;
+        }
+        if (this.gettingDiff) {
+            this.pendingRefresh = true;
+            return;
+        }
+        this.gettingDiff = true;
+        try {
+            let diff = await this.plugin.gitManager.getDiffString(
+                this.state.bFile,
+                this.state.aRef == "HEAD",
+                this.state.bRef
+            );
+            if (this.closed) return;
+            this.contentEl.empty();
 
-                const vaultPath = this.plugin.gitManager.getRelativeVaultPath(
-                    this.state.bFile
-                );
-                if (!diff) {
-                    if (
-                        this.plugin.gitManager instanceof SimpleGit &&
-                        (await this.plugin.gitManager.isTracked(
-                            this.state.bFile
-                        ))
-                    ) {
-                        // File is tracked but no changes
-                        diff = [
-                            `--- ${this.state.aFile}`,
-                            `+++ ${this.state.bFile}`,
-                            "",
-                        ].join("\n");
-                    } else if (await this.app.vault.adapter.exists(vaultPath)) {
-                        const content =
-                            await this.app.vault.adapter.read(vaultPath);
-                        const header = `--- /dev/null
+            const vaultPath = this.plugin.gitManager.getRelativeVaultPath(
+                this.state.bFile
+            );
+            if (!diff) {
+                if (
+                    this.plugin.gitManager instanceof SimpleGit &&
+                    (await this.plugin.gitManager.isTracked(this.state.bFile))
+                ) {
+                    // File is tracked but no changes
+                    diff = [
+                        `--- ${this.state.aFile}`,
+                        `+++ ${this.state.bFile}`,
+                        "",
+                    ].join("\n");
+                } else if (await this.app.vault.adapter.exists(vaultPath)) {
+                    const content =
+                        await this.app.vault.adapter.read(vaultPath);
+                    const header = `--- /dev/null
 +++ ${this.state.bFile}
 @@ -0,0 +1,${content.split("\n").length} @@`;
 
-                        diff = [
-                            ...header.split("\n"),
-                            ...content.split("\n").map((line) => `+${line}`),
-                        ].join("\n");
-                    }
+                    diff = [
+                        ...header.split("\n"),
+                        ...content.split("\n").map((line) => `+${line}`),
+                    ].join("\n");
                 }
+            }
+            if (this.closed) return;
 
-                if (diff) {
-                    const diffEl = this.parser
-                        .parseFromString(html(diff), "text/html")
-                        .querySelector(".d2h-file-diff");
-                    this.contentEl.append(diffEl!);
-                } else {
-                    const div = this.contentEl.createDiv({
-                        cls: "obsidian-git-center",
-                    });
-                    div.createSpan({
-                        text: "⚠️",
-                        attr: { style: "font-size: 2em" },
-                    });
-                    div.createEl("br");
-                    div.createSpan({
-                        text: "File not found: " + this.state.bFile,
-                    });
-                }
-            } finally {
-                this.gettingDiff = false;
+            if (diff) {
+                const diffEl = this.parser
+                    .parseFromString(html(diff), "text/html")
+                    .querySelector(".d2h-file-diff");
+                this.contentEl.append(diffEl!);
+            } else {
+                const div = this.contentEl.createDiv({
+                    cls: "obsidian-git-center",
+                });
+                div.createSpan({
+                    text: "⚠️",
+                    attr: { style: "font-size: 2em" },
+                });
+                div.createEl("br");
+                div.createSpan({
+                    text: "File not found: " + this.state.bFile,
+                });
+            }
+        } finally {
+            this.gettingDiff = false;
+            if (this.pendingRefresh && !this.closed) {
+                this.pendingRefresh = false;
+                this.refresh().catch(console.error);
             }
         }
     }

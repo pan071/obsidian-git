@@ -4,9 +4,18 @@ import { DIFF_VIEW_CONFIG, SPLIT_DIFF_VIEW_CONFIG } from "src/constants";
 import type { DiffViewState } from "src/types";
 
 /**
- * tab 分组节点的最小结构，用于把新 diff tab 追加到分组末尾。
+ * 判断父节点是否为带 children 列表的桌面端 tab 分组。
  */
-type DiffTabGroup = WorkspaceSplit & { children?: unknown[] };
+function hasTabChildren(
+    parent: unknown
+): parent is WorkspaceSplit & { children: unknown[] } {
+    return (
+        typeof parent === "object" &&
+        parent !== null &&
+        "children" in parent &&
+        Array.isArray((parent as { children?: unknown }).children)
+    );
+}
 
 /**
  * 判断两个 diff 视图状态是否描述同一份差异。
@@ -24,7 +33,7 @@ export function isSameDiffState(
         left.aFile === right.aFile &&
         left.bFile === right.bFile &&
         left.aRef === right.aRef &&
-        left.bRef === right.bRef
+        (left.bRef ?? undefined) === (right.bRef ?? undefined)
     );
 }
 
@@ -49,8 +58,7 @@ export function findExistingDiffLeaf(
         // 只比较同类型视图
         if (viewState.type !== viewType) return;
         const leafState = viewState.state as unknown as
-            | DiffViewState
-            | undefined;
+            DiffViewState | undefined;
         // 视图状态尚未就绪时跳过
         if (!leafState || !isSameDiffState(leafState, state)) return;
         match = leaf;
@@ -78,10 +86,16 @@ export function getNewDiffLeaf(
     }
     // 取最近活跃的 tab 分组作为新 diff tab 的落点
     const recentLeaf = app.workspace.getMostRecentLeaf();
-    const parent = recentLeaf?.parent as DiffTabGroup | undefined;
-    // 桌面端 tab 分组包含 children，可直接插入到末尾
-    if (parent && Array.isArray(parent.children)) {
-        return app.workspace.createLeafInParent(parent, parent.children.length);
+    const parent = recentLeaf?.parent;
+    // 桌面端 tab 分组包含 children，可直接插入到末尾并先激活，
+    // 避免后续 setViewState 在未激活的隐藏容器内初始化 Diff 视图
+    if (hasTabChildren(parent)) {
+        const leaf = app.workspace.createLeafInParent(
+            parent,
+            parent.children.length
+        );
+        app.workspace.setActiveLeaf(leaf, { focus: true });
+        return leaf;
     }
     // 移动端或布局结构异常时退回默认的新 tab 行为
     return app.workspace.getLeaf("tab");
@@ -105,8 +119,7 @@ export function closeStaleDiffLeaves(workspace: Workspace): void {
             return;
         }
         const state = viewState.state as unknown as
-            | Partial<DiffViewState>
-            | undefined;
+            Partial<DiffViewState> | undefined;
         // 缺少 aRef 的状态无法判定来源，直接忽略
         if (!state || typeof state.aRef !== "string") return;
         // Changes 视图比较工作区与暂存区，提交后不再有效

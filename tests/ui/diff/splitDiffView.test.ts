@@ -117,6 +117,7 @@ function editorWithText(text: string) {
             update: vi.fn(() => ({})),
         },
         dispatch: vi.fn(),
+        requestMeasure: vi.fn(),
     };
 }
 
@@ -188,5 +189,51 @@ describe("SplitDiffView", () => {
         expect(view.refreshing).toBe(false);
         await view.updateRefEditors();
         expect(gitShow).toHaveBeenCalledTimes(3);
+    });
+
+    it("runs a queued working-tree update instead of dropping it during ref refresh", async () => {
+        const { view, read } = createView({ bRef: undefined });
+        read.mockResolvedValue("updated working tree");
+        let resolveShow!: (value: string) => void;
+        vi.spyOn(view, "gitShow").mockImplementation(
+            () =>
+                new Promise<string>((resolve) => {
+                    resolveShow = resolve;
+                })
+        );
+
+        const refPromise = view.updateRefEditors();
+        await view.updateModifiableEditor();
+        expect(read).not.toHaveBeenCalled();
+
+        resolveShow("a");
+        await refPromise;
+        await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+        expect(view.mergeView?.b.dispatch).toHaveBeenCalledOnce();
+    });
+
+    it("recreates the merge view when refreshContent runs on an empty view", async () => {
+        const { view } = createView({ bRef: undefined });
+        view.mergeView = undefined;
+        const createMergeView = vi
+            .spyOn(view, "createMergeView")
+            .mockResolvedValue();
+
+        await view.refreshContent();
+
+        expect(createMergeView).toHaveBeenCalledOnce();
+    });
+
+    it("refreshes both editors and requests layout measure when refreshContent reuses an existing view", async () => {
+        const { view, read } = createView({ bRef: undefined });
+        read.mockResolvedValue("latest working tree");
+        vi.spyOn(view, "gitShow").mockResolvedValue("latest index");
+
+        await view.refreshContent();
+
+        expect(view.mergeView?.a.dispatch).toHaveBeenCalledOnce();
+        expect(view.mergeView?.b.dispatch).toHaveBeenCalledOnce();
+        expect(view.mergeView?.a.requestMeasure).toHaveBeenCalledOnce();
+        expect(view.mergeView?.b.requestMeasure).toHaveBeenCalledOnce();
     });
 });

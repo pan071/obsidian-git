@@ -58,6 +58,10 @@ export default class SplitDiffView extends ItemView {
     fileSaveDebouncer!: Debouncer<[string], void>;
     bIsEditable!: boolean;
     private indexUnmerged = false;
+    private closed = false;
+    private pendingRecreate = false;
+    private pendingRefUpdate = false;
+    private pendingModifiableUpdate = false;
 
     /**
      * The diff side, whose editor got focused last. Used to resolve the
@@ -248,15 +252,62 @@ export default class SplitDiffView extends ItemView {
     }
 
     onClose(): Promise<void> {
+        this.closed = true;
+        this.pendingRecreate = false;
+        this.pendingRefUpdate = false;
+        this.pendingModifiableUpdate = false;
         this.horizontalScroll?.destroy();
         this.horizontalScroll = undefined;
+        this.mergeView?.destroy();
+        this.mergeView = undefined;
         window.clearInterval(this.intervalRef);
         return super.onClose();
     }
 
     async onOpen(): Promise<void> {
+        this.closed = false;
         await this.createMergeView();
         return super.onOpen();
+    }
+
+    private flushPendingRefresh(): void {
+        if (this.closed || this.refreshing) return;
+        if (this.pendingRecreate) {
+            this.pendingRecreate = false;
+            this.pendingRefUpdate = false;
+            this.pendingModifiableUpdate = false;
+            this.createMergeView().catch(console.error);
+            return;
+        }
+        if (this.pendingRefUpdate) {
+            this.pendingRefUpdate = false;
+            this.updateRefEditors().catch(console.error);
+            return;
+        }
+        if (this.pendingModifiableUpdate) {
+            this.pendingModifiableUpdate = false;
+            this.updateModifiableEditor().catch(console.error);
+        }
+    }
+
+    /**
+     * 重新同步当前差异视图；若尚未成功构建 MergeView 则重建，否则刷新两侧内容并重新测量布局。
+     */
+    async refreshContent(): Promise<void> {
+        if (this.closed) return;
+        if (!this.mergeView || this.indexUnmerged) {
+            await this.createMergeView();
+            return;
+        }
+        await this.updateRefEditors();
+        if (this.state?.bRef == undefined) {
+            await this.updateModifiableEditor();
+        }
+        if (this.mergeView) {
+            this.mergeView.a.requestMeasure();
+            this.mergeView.b.requestMeasure();
+            this.horizontalScroll?.scheduleUpdate();
+        }
     }
 
     async gitShow(commitHash: string, file: string): Promise<string> {
@@ -324,7 +375,11 @@ export default class SplitDiffView extends ItemView {
     }
 
     async updateModifiableEditor() {
-        if (!this.mergeView || this.refreshing) return;
+        if (this.closed || !this.mergeView) return;
+        if (this.refreshing) {
+            this.pendingModifiableUpdate = true;
+            return;
+        }
         const bEditor = this.mergeView.b;
 
         this.refreshing = true;
@@ -332,6 +387,7 @@ export default class SplitDiffView extends ItemView {
             const newContent = await this.app.vault.adapter.read(
                 this.plugin.gitManager.getRelativeVaultPath(this.state.bFile)
             );
+            if (this.closed || !this.mergeView) return;
             if (newContent != bEditor.state.doc.toString()) {
                 const transaction = bEditor.state.update({
                     changes: {
@@ -348,6 +404,7 @@ export default class SplitDiffView extends ItemView {
             }
         } finally {
             this.refreshing = false;
+            this.flushPendingRefresh();
         }
     }
 
@@ -356,7 +413,11 @@ export default class SplitDiffView extends ItemView {
      * So only the non editable editors.
      */
     async updateRefEditors() {
-        if (!this.mergeView || this.refreshing) return;
+        if (this.closed || !this.mergeView) return;
+        if (this.refreshing) {
+            this.pendingRefUpdate = true;
+            return;
+        }
         const aEditor = this.mergeView.a;
         const bEditor = this.mergeView.b;
 
@@ -368,9 +429,9 @@ export default class SplitDiffView extends ItemView {
             if (this.state.bRef != undefined) {
                 bText = await this.gitShow(this.state.bRef, this.state.bFile);
             }
+            if (this.closed || !this.mergeView) return;
             if (this.indexUnmerged) {
-                this.refreshing = false;
-                await this.createMergeView();
+                this.pendingRecreate = true;
                 return;
             }
             if (aText != aEditor.state.doc.toString()) {
@@ -396,6 +457,7 @@ export default class SplitDiffView extends ItemView {
             }
         } finally {
             this.refreshing = false;
+            this.flushPendingRefresh();
         }
     }
 
@@ -622,148 +684,149 @@ export default class SplitDiffView extends ItemView {
 
     async createMergeView() {
         if (
-            this.state?.aFile &&
-            this.state?.bFile &&
-            !this.refreshing &&
-            this.plugin.gitManager
+            this.closed ||
+            !this.state?.aFile ||
+            !this.state?.bFile ||
+            !this.plugin.gitManager
         ) {
-            this.refreshing = true;
-            try {
-                // cleanup
-                this.horizontalScroll?.destroy();
-                this.horizontalScroll = undefined;
-                this.mergeView?.destroy();
-                const container = this.containerEl.children[1]!;
-                container.empty();
+            return;
+        }
+        if (this.refreshing) {
+            this.pendingRecreate = true;
+            return;
+        }
 
-                // new
+        this.refreshing = true;
+        try {
+            // cleanup
+            this.horizontalScroll?.destroy();
+            this.horizontalScroll = undefined;
+            this.mergeView?.destroy();
+            this.mergeView = undefined;
+            const container = this.containerEl.children[1]!;
+            container.empty();
 
-                this.contentEl.addClass("git-split-diff-view", "git-diff");
-                this.contentEl.toggleClass(
-                    "git-diff-no-wrap",
-                    !this.plugin.settings.diffLineWrapping
+            // new
+
+            this.contentEl.addClass("git-split-diff-view", "git-diff");
+            this.contentEl.toggleClass(
+                "git-diff-no-wrap",
+                !this.plugin.settings.diffLineWrapping
+            );
+            this.bIsEditable = await this.bShouldBeEditable();
+            this.indexUnmerged = false;
+
+            const aText = await this.gitShow(this.state.aRef, this.state.aFile);
+
+            let bText: string;
+            if (this.state.bRef != undefined) {
+                bText = await this.gitShow(this.state.bRef, this.state.bFile);
+            } else {
+                const bVaultPath = this.plugin.gitManager.getRelativeVaultPath(
+                    this.state.bFile
                 );
-                this.bIsEditable = await this.bShouldBeEditable();
-                this.indexUnmerged = false;
-
-                const aText = await this.gitShow(
-                    this.state.aRef,
-                    this.state.aFile
-                );
-
-                let bText: string;
-                if (this.state.bRef != undefined) {
-                    bText = await this.gitShow(
-                        this.state.bRef,
-                        this.state.bFile
-                    );
+                if (await this.app.vault.adapter.exists(bVaultPath)) {
+                    bText = await this.app.vault.adapter.read(bVaultPath);
                 } else {
-                    const bVaultPath =
-                        this.plugin.gitManager.getRelativeVaultPath(
-                            this.state.bFile
-                        );
-                    if (await this.app.vault.adapter.exists(bVaultPath)) {
-                        bText = await this.app.vault.adapter.read(bVaultPath);
-                    } else {
-                        bText = "";
-                    }
+                    bText = "";
                 }
-
-                const basicExtensions = [
-                    lineNumbers(),
-                    highlightSelectionMatches(),
-                    drawSelection(),
-                    keymap.of([...standardKeymap, indentWithTab]),
-                    history(),
-                    search(),
-                    this.lineWrappingCompartment.of(
-                        this.lineWrappingExtension()
-                    ),
-                ];
-
-                const autoSavePlugin = ViewPlugin.define((view) => ({
-                    update: (update) => {
-                        if (
-                            update.docChanged &&
-                            !update.transactions.some((tr) =>
-                                tr.annotation(Transaction.remote)
-                            )
-                        ) {
-                            const lhsContent = view.state.doc.toString();
-                            this.fileSaveDebouncer(lhsContent);
-                        }
-                    },
-                }));
-
-                const aState = {
-                    doc: aText,
-                    extensions: [
-                        ...basicExtensions,
-                        ...this.sideExtensions("a"),
-                        EditorState.readOnly.of(true),
-                        readOnlyEditorTheme,
-                    ],
-                };
-
-                const bExtensions = [
-                    ...basicExtensions,
-                    ...this.sideExtensions("b"),
-                ];
-
-                // Only make the editor modifiable when viewing the working tree version
-                if (!this.bIsEditable) {
-                    bExtensions.push(
-                        EditorState.readOnly.of(true),
-                        readOnlyEditorTheme
-                    );
-                } else {
-                    bExtensions.push(autoSavePlugin);
-                }
-
-                const bState = {
-                    doc: bText,
-                    extensions: bExtensions,
-                };
-
-                container.addClasses([
-                    "cm-s-obsidian",
-                    "mod-cm6",
-                    "markdown-source-view",
-                    "cm-content",
-                ]);
-
-                const showButtons =
-                    this.plugin.gitManager instanceof SimpleGit &&
-                    !this.indexUnmerged &&
-                    (this.state.bRef === undefined || this.state.bRef === "");
-
-                this.mergeView = new MergeView({
-                    b: bState,
-                    a: aState,
-                    collapseUnchanged: {
-                        minSize: 6,
-                        margin: 4,
-                    },
-                    renderRevertControl: showButtons
-                        ? () => this.renderButtons(container)
-                        : undefined,
-                    revertControls: showButtons ? "a-to-b" : undefined,
-                    diffConfig: {
-                        timeout: getSplitDiffTimeout(
-                            this.plugin.settings.diffTimeout,
-                            this.bIsEditable
-                        ),
-                    },
-                    parent: container,
-                });
-                // The scrollbars stick to the bottom of the vertically scrolling container
-                this.horizontalScroll = new SplitDiffHorizontalScroll(
-                    this.mergeView,
-                    container as HTMLElement
-                );
-            } finally {
-                this.refreshing = false;
             }
+            if (this.closed) return;
+
+            const basicExtensions = [
+                lineNumbers(),
+                highlightSelectionMatches(),
+                drawSelection(),
+                keymap.of([...standardKeymap, indentWithTab]),
+                history(),
+                search(),
+                this.lineWrappingCompartment.of(this.lineWrappingExtension()),
+            ];
+
+            const autoSavePlugin = ViewPlugin.define((view) => ({
+                update: (update) => {
+                    if (
+                        update.docChanged &&
+                        !update.transactions.some((tr) =>
+                            tr.annotation(Transaction.remote)
+                        )
+                    ) {
+                        const lhsContent = view.state.doc.toString();
+                        this.fileSaveDebouncer(lhsContent);
+                    }
+                },
+            }));
+
+            const aState = {
+                doc: aText,
+                extensions: [
+                    ...basicExtensions,
+                    ...this.sideExtensions("a"),
+                    EditorState.readOnly.of(true),
+                    readOnlyEditorTheme,
+                ],
+            };
+
+            const bExtensions = [
+                ...basicExtensions,
+                ...this.sideExtensions("b"),
+            ];
+
+            // Only make the editor modifiable when viewing the working tree version
+            if (!this.bIsEditable) {
+                bExtensions.push(
+                    EditorState.readOnly.of(true),
+                    readOnlyEditorTheme
+                );
+            } else {
+                bExtensions.push(autoSavePlugin);
+            }
+
+            const bState = {
+                doc: bText,
+                extensions: bExtensions,
+            };
+
+            container.addClasses([
+                "cm-s-obsidian",
+                "mod-cm6",
+                "markdown-source-view",
+                "cm-content",
+            ]);
+
+            const showButtons =
+                this.plugin.gitManager instanceof SimpleGit &&
+                !this.indexUnmerged &&
+                (this.state.bRef === undefined || this.state.bRef === "");
+
+            this.mergeView = new MergeView({
+                b: bState,
+                a: aState,
+                collapseUnchanged: {
+                    minSize: 6,
+                    margin: 4,
+                },
+                renderRevertControl: showButtons
+                    ? () => this.renderButtons(container)
+                    : undefined,
+                revertControls: showButtons ? "a-to-b" : undefined,
+                diffConfig: {
+                    timeout: getSplitDiffTimeout(
+                        this.plugin.settings.diffTimeout,
+                        this.bIsEditable
+                    ),
+                },
+                parent: container,
+                root: container.doc,
+            });
+            // The scrollbars stick to the bottom of the vertically scrolling container
+            this.horizontalScroll = new SplitDiffHorizontalScroll(
+                this.mergeView,
+                container as HTMLElement
+            );
+        } finally {
+            this.refreshing = false;
+            this.flushPendingRefresh();
         }
     }
 }

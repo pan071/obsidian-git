@@ -1,3 +1,4 @@
+import type { WorkspaceLeaf } from "obsidian";
 import { Platform, TFile } from "obsidian";
 import {
     DIFF_VIEW_CONFIG,
@@ -7,10 +8,9 @@ import {
 import type ObsidianGit from "./main";
 import { SimpleGit } from "./gitManager/simpleGit";
 import { splitRemoteBranch } from "./utils";
-import {
-    findExistingDiffLeaf,
-    getNewDiffLeaf,
-} from "./ui/diff/diffLeaves";
+import DiffView from "./ui/diff/diffView";
+import { findExistingDiffLeaf, getNewDiffLeaf } from "./ui/diff/diffLeaves";
+import SplitDiffView from "./ui/diff/splitDiffView";
 import { GeneralModal } from "./ui/modals/generalModal";
 import type { DiffViewState, ReadOnlyFileViewState } from "./types";
 
@@ -114,23 +114,60 @@ export default class Tools {
                 ? SPLIT_DIFF_VIEW_CONFIG.type
                 : DIFF_VIEW_CONFIG.type;
 
-        // 相同差异已经打开时直接激活原 tab，不再重复创建
+        // 相同差异已经打开时直接激活原 tab 并同步刷新，避免复用到陈旧或未就绪的空视图
         const existingLeaf = findExistingDiffLeaf(
             this.plugin.app.workspace,
             viewType,
             state
         );
         if (existingLeaf) {
-            void this.plugin.app.workspace.revealLeaf(existingLeaf);
+            void this.revealAndRefreshDiffLeaf(existingLeaf).catch(
+                console.error
+            );
             return;
         }
 
         // 新建 diff 视图并追加到当前 tab 组末尾
-        void getNewDiffLeaf(this.plugin.app, event)?.setViewState({
+        const newLeaf = getNewDiffLeaf(this.plugin.app, event);
+        if (!newLeaf) return;
+        void this.openDiffInLeaf(newLeaf, viewType, state).catch(console.error);
+    }
+
+    private async revealAndRefreshDiffLeaf(leaf: WorkspaceLeaf): Promise<void> {
+        const wasDeferred = leaf.isDeferred ?? false;
+        await this.plugin.app.workspace.revealLeaf(leaf);
+        const view = leaf.view;
+        if (view instanceof SplitDiffView) {
+            if (!wasDeferred || !view.mergeView) {
+                await view.refreshContent();
+            }
+        } else if (view instanceof DiffView) {
+            if (!wasDeferred || !view.contentEl.hasChildNodes()) {
+                await view.refresh();
+            }
+        }
+    }
+
+    private async openDiffInLeaf(
+        leaf: WorkspaceLeaf,
+        viewType: string,
+        state: DiffViewState
+    ): Promise<void> {
+        await leaf.setViewState({
             type: viewType,
             active: true,
             state: state,
         });
+        await this.plugin.app.workspace.revealLeaf(leaf);
+        const view = leaf.view;
+        if (view instanceof SplitDiffView && !view.mergeView) {
+            await view.createMergeView();
+        } else if (
+            view instanceof DiffView &&
+            !view.contentEl.hasChildNodes()
+        ) {
+            await view.refresh();
+        }
     }
 
     async openFileAtCommit(file: string, ref: string): Promise<void> {
